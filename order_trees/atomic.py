@@ -53,6 +53,21 @@ def atomic_write(path: Path | str, payload: bytes) -> None:
         os.close(dir_fd)
 
 
+def fsync_directory(directory: Path | str) -> None:
+    """fsync a directory so a rename or unlink is durable."""
+    directory = Path(directory)
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_CLOEXEC"):
+        dir_flags |= os.O_CLOEXEC
+    dir_fd = os.open(directory, dir_flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def durable_unlink(path: Path | str) -> None:
     """Remove *path* and fsync the directory. Missing files are ignored."""
     path = Path(path)
@@ -60,12 +75,4 @@ def durable_unlink(path: Path | str) -> None:
         os.unlink(path)
     except FileNotFoundError:
         return
-    directory = path.parent
-    dir_flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        dir_flags |= os.O_DIRECTORY
-    dir_fd = os.open(directory, dir_flags)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
+    fsync_directory(path.parent)

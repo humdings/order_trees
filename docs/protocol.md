@@ -16,6 +16,8 @@ A `batch` that loaded a file an outsider then changed or removed raises `Conflic
 
 `DirMap.pop` deletes the file and returns a plain dict. `FileMap.pop` removes one field and writes the document. Legacy cache objects follow the gone rule. Advisory locks coordinate library users only. Outside edits are detected, not blocked. An optional `on_remove(key, last_document_or_None)` runs once when a directory map notices a key is gone. The default is no callback.
 
+A library delete (`del records[key]`, `DirMap.pop`, a batch commit that deletes a key, or `FileMap.remove`) also removes the lock sidecar. The sidecar stays locked until the document is unlinked, and the sidecar itself is unlinked before that lock is released. An outside `rm` does not remove the sidecar. `prune_orphan_locks` deletes sidecars whose document is gone and skips any sidecar that is currently held.
+
 ## Agreed
 
 ### 1. A missing file is an implicit delete from the directory map
@@ -194,7 +196,7 @@ Tests, not implemented:
 
 ### 10. `pop` on a directory key returns a dict, and `pop` of a field writes
 
-`DirMap.pop(key)` deletes that file, drops `key` from the map, and returns a plain dict copy of the document. The copy is not a `FileMap`. Editing it does not write. A `FileMap` already held for `key` then follows rule 2: `document` is `None` and reads raise `Gone`. A missing key raises `KeyError`. `pop(key, default)` returns `default` and does not change the disk.
+`DirMap.pop(key)` deletes that file and its lock sidecar (rule 14), drops `key` from the map, and returns a plain dict copy of the document. The copy is not a `FileMap`. Editing it does not write. A `FileMap` already held for `key` then follows rule 2: `document` is `None` and reads raise `Gone`. A missing key raises `KeyError`. `pop(key, default)` returns `default` and does not change the disk.
 
 `FileMap.pop(field)` is an ordinary mapping pop on a live document. It removes `field`, writes the remaining document with the atomic rename from rule 8, and returns the value that was stored. A missing field raises `KeyError` unless a default is passed. If the path is already gone, `pop` raises `Gone` and does not create the file.
 
@@ -220,6 +222,7 @@ The lock does not stop a shell `rm`, `mv`, or overwrite. Those edits are detecte
 - A library write still lands by the atomic rename in rule 8, so a crash does not leave a half-written document.
 - A `batch` that loaded a file an outsider then changed or removed raises `Conflict` and leaves that outsider's disk state, rule 7.
 - A removed path is gone, rule 2. A replacement at the same path is loaded, rule 5. A rename to another key drops the old key, rule 4.
+- A library delete also removes the sidecar, rule 14. An outside `rm` does not.
 
 Test, not implemented: `tests/test_concurrency.py::test_library_writers_exclude_each_other_and_rm_does_not_take_the_lock` — one library writer blocks another on the same file, and a shell `rm` during that lock returns without waiting. The removal is then visible as `Gone` or as a `Conflict` on commit, not as a blocked `rm`.
 
@@ -241,3 +244,50 @@ The key is already absent when the callback runs, including when the callback wa
 Test, not implemented:
 
 - `tests/test_dirmap.py::test_on_remove_fires_once_per_disappeared_key` — with no callback, an external `rm` does no extra work and raises nothing from a callback. With `on_remove`, an external `rm` noticed by iteration calls it once with `("a", {"label": "alpha"})` if that document had been loaded, and with `("a", None)` if only the name had been seen. `del` and `pop` each call it once. A second check does not call it again. A same-path overwrite does not call it. A raised exception propagates, and the key stays absent.
+
+### 14. A library delete removes the document and then its lock sidecar
+
+`del records[key]`, `DirMap.pop(key)`, a directory-batch commit that deletes a key, and `FileMap.remove()` delete the document through the library. The lock sidecar is `.{filename}.lock` beside the document (`lock_path_for`). The library removes it. Callers do not.
+
+The protocol, for cooperating processes:
+
+1. Take the exclusive sidecar lock, the same `FcntlLock` writers use. If this process already holds that lock object, the take is reentrant. A different file description in this process is not reentrant: `flock` on a second descriptor blocks, so deletion reuses the document's lock object.
+2. After `flock` returns, keep the lock only if the open file description still refers to the directory entry (`fstat` inode and device match `stat` of the path). If the entry was unlinked or replaced, close the descriptor and take the lock again. Every acquire does this, including writers, so a waiter blocked on an unlinked sidecar does not treat that stale inode as exclusion against a new sidecar.
+3. While the lock is held, unlink the document and fsync the directory. A missing document is not an error.
+4. Unlink the sidecar while the lock is still held, and only if the path still names the inode we hold. Then fsync the directory. Releasing the lock closes the descriptor. The lock was on an inode that no longer has a name.
+5. Do not unlink the sidecar a second time. A writer that arrives after step 4 creates a new sidecar (a new inode) and may create the document. This delete does not remove that new pair.
+
+Unlinking the sidecar after the lock was released would let a writer lock the old sidecar and recreate the document, and the following unlink would remove the sidecar from under them. A third process could then create another sidecar and also acquire it. Both would write. Step 4 closes that race.
+
+An outside `rm` of the document does not take the lock and does not remove the sidecar. The key is still an implicit delete (rule 1). The sidecar stays until `prune_orphan_locks` or a later library delete of that path.
+
+A library move of a document onto another path holds the source sidecar across the move and drops it the same way, once the source path is no longer a regular file.
+
+Tests:
+
+- `tests/test_lock_lifecycle.py::test_delete_removes_the_document_and_the_sidecar`
+- `tests/test_lock_lifecycle.py::test_pop_batch_and_rollback_sidecar`
+- `tests/test_lock_lifecycle.py::test_filemap_remove_deletes_the_sidecar`
+- `tests/test_lock_lifecycle.py::test_external_rm_leaves_the_sidecar`
+- `tests/test_lock_lifecycle.py::test_delete_waits_while_another_process_holds_the_lock`
+- `tests/test_lock_lifecycle.py::test_waiter_locks_a_new_sidecar_after_unlink`
+- `tests/test_lock_lifecycle.py::test_writer_and_deleter_leave_no_orphan_sidecar`
+- `tests/test_lock_lifecycle.py::test_remove_reenters_a_lock_this_thread_already_holds`
+
+### 15. Orphan sidecars can be pruned while other processes run
+
+`prune_orphan_locks(directory, suffix=".json")` and `DirMap.prune_orphan_locks()` remove sidecar files whose document is not a regular file. A sidecar is `.{document_name}.lock` where `document_name` ends with the suffix. The directory lock `.order_trees.lock` is not one of those, and it is left in place. Names that are not regular files are skipped.
+
+For each candidate, if the document is a regular file, the sidecar stays. Otherwise the pruner tries a non-blocking exclusive lock:
+
+- If that fails, someone holds the sidecar (or this process holds it on another descriptor) and the sidecar stays, even though the document is gone.
+- If the lock is acquired, the document is checked again. When it is still absent and the descriptor still names the directory entry, the sidecar is unlinked while the lock is held, then the lock is released.
+- If the document is a regular file once the lock is held, the sidecar stays.
+
+Pruning does not delete documents. It does not wait on a lock another process holds.
+
+Tests:
+
+- `tests/test_lock_lifecycle.py::test_prune_removes_free_orphans_and_skips_held_locks`
+- `tests/test_lock_lifecycle.py::test_prune_respects_a_custom_suffix`
+- `tests/test_lock_lifecycle.py::test_prune_missing_directory_and_rejects_a_file`

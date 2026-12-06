@@ -43,7 +43,7 @@ from order_trees.factory import (
 )
 from order_trees.filemap import OVERLAY_POLICY, FileMap
 from order_trees.legacy import JsonCache, OrderTree
-from order_trees.locking import FcntlLock, NullLock
+from order_trees.locking import FcntlLock, NullLock, delete_document, prune_orphan_locks
 from order_trees.orders import new_order_record, stage_order
 from order_trees.reload import (
     AlwaysReload,
@@ -68,6 +68,8 @@ __all__ = [
     "OrderTreesError",
     "FcntlLock",
     "NullLock",
+    "delete_document",
+    "prune_orphan_locks",
     "StatReload",
     "InotifyReload",
     "WatchfilesReload",

@@ -32,6 +32,8 @@ Writes go to a temp file in the same directory, fsync, rename over the target, t
 
 A `fcntl` lock beside the file keeps two cooperating writers from clobbering each other. `DirMap` uses one lock per file, so different keys do not block each other.
 
+`del records[key]`, `pop`, and `FileMap.remove()` delete the document and that lock file. The lock is held while the document is unlinked, and the lock file is removed before the lock is released. Removing the document from outside the library leaves the lock file behind. `prune_orphan_locks(directory)` deletes those leftovers and skips any lock file another process is holding. `records.prune_orphan_locks()` does the same for one directory map.
+
 Conflict policy is overlay. On a partial write, if the file changed since the last load, it is read again and this write's top-level keys are applied on top. Those keys win, including deletes. Every other key keeps the value from the file. There is no merge inside a single key. `replace()` and `records[key] = {...}` overwrite that whole document.
 
 `modify(key, fn)` and `with m.batch():` hold the lock across the read and the write, and a batch writes once. An exception inside `batch()` does not write. `m[k] = m[k] + 1` is not atomic; the read happens before the lock.

@@ -37,3 +37,77 @@ def replace_file(path: str, payload: bytes) -> None:
     tmp = target.with_name(f".editor-{os.getpid()}.tmp")
     tmp.write_bytes(payload)
     os.replace(tmp, target)
+
+
+def hold_lock(lock_path: str, ready: str, release: str) -> None:
+    import time
+    from pathlib import Path
+
+    from order_trees.locking import FcntlLock
+
+    lock = FcntlLock(lock_path)
+    with lock:
+        Path(ready).write_text("held")
+        while not Path(release).exists():
+            time.sleep(0.01)
+
+
+def dirmap_delete(directory: str, key: str, started: str, done: str) -> None:
+    from pathlib import Path
+
+    from order_trees import DirMap
+
+    Path(started).write_text("1")
+    book = DirMap(directory)
+    try:
+        del book[key]
+    except KeyError:
+        Path(done).write_text("missing")
+        return
+    Path(done).write_text("deleted")
+
+
+def block_on_lock_then_mark(lock_path: str, mark: str) -> None:
+    from pathlib import Path
+
+    from order_trees.locking import FcntlLock
+
+    lock = FcntlLock(lock_path)
+    lock.acquire()
+    try:
+        text = "held" if lock.holds_entry() else "mismatch"
+        Path(mark).write_text(text)
+    finally:
+        lock.release()
+
+
+def stress_writer(directory: str, key: str, cycles: int) -> None:
+    from order_trees import DirMap
+    from order_trees.errors import Gone
+
+    book = DirMap(directory)
+    for index in range(cycles):
+        payload = {"n": index, "who": "writer"}
+        wrote = False
+        for _ in range(100):
+            try:
+                book[key] = payload
+                wrote = True
+                break
+            except Gone:
+                continue
+        if not wrote:
+            raise RuntimeError(f"could not write {payload!r}")
+    book.close()
+
+
+def stress_deleter(directory: str, key: str, cycles: int) -> None:
+    from order_trees import DirMap
+
+    book = DirMap(directory)
+    for _ in range(cycles):
+        try:
+            del book[key]
+        except KeyError:
+            pass
+    book.close()
