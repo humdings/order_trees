@@ -5,6 +5,7 @@ default), as a ``FileMap``. Assigning ``book["id"] = {...}`` replaces that
 file. Deleting the key removes the file.
 
 Dotfiles, the lock file, temp files, and subdirectories are not keys.
+Deleting a key removes the document and then its lock sidecar.
 
 ``batch`` holds the directory lock and writes each touched file once on a
 clean exit. Field-level batches on one file are ``with folder[key].batch()``.
@@ -20,11 +21,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from order_trees.atomic import durable_unlink
 from order_trees.codec import Codec, JsonCodec
 from order_trees.errors import Conflict
 from order_trees.filemap import FileMap
-from order_trees.locking import FcntlLock
+from order_trees.locking import FcntlLock, delete_document, prune_orphan_locks
 from order_trees.reload import (
     entry_is_regular_file,
     file_signature,
@@ -356,10 +356,19 @@ class DirMap(MutableMapping[str, FileMap]):
                     last = self._last_doc.get(key)
             else:
                 last = self._last_doc.get(key)
+        path = self._file_path(key)
         fm = self._maps.pop(key, None)
-        if fm is not None:
-            fm.close()
-        durable_unlink(self._file_path(key))
+        try:
+            if fm is not None:
+                fm.remove()
+            elif self._shared_lock is not None:
+                with self._shared_lock:
+                    delete_document(path)
+            else:
+                delete_document(path)
+        finally:
+            if fm is not None:
+                fm.close()
         self._keys.discard(key)
         self._seen.discard(key)
         self._last_doc.pop(key, None)
@@ -367,6 +376,15 @@ class DirMap(MutableMapping[str, FileMap]):
         if self._on_remove is not None:
             payload = copy.deepcopy(last) if isinstance(last, dict) else None
             self._on_remove(key, payload)
+
+    def prune_orphan_locks(self) -> list[Path]:
+        """Remove lock sidecars here whose document file is gone.
+
+        A sidecar another process holds is left in place. The directory
+        lock used by ``batch`` is not a document sidecar and is kept.
+        Returns the removed paths, sorted by filename.
+        """
+        return prune_orphan_locks(self.path, suffix=self._suffix)
 
     def _unlink(self, key: str) -> None:
         self._remove_key(key)

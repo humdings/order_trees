@@ -43,7 +43,7 @@ from typing import Any, Callable, Optional, Union
 from order_trees.atomic import atomic_write
 from order_trees.codec import Codec, JsonCodec
 from order_trees.errors import Conflict, DocumentError, EmptyFileError, Gone
-from order_trees.locking import FcntlLock, lock_path_for
+from order_trees.locking import FcntlLock, delete_document, lock_path_for
 from order_trees.proxy import wrap
 from order_trees.reload import file_signature, is_directory, is_regular_file, make_reload
 from order_trees.values import plain
@@ -442,6 +442,29 @@ class FileMap(MutableMapping[str, Any]):
                 self._write_locked()
             finally:
                 self._creating = False
+
+    def remove(self) -> None:
+        """Delete this document and its lock sidecar.
+
+        The writer lock is held while the document is unlinked. The sidecar
+        is removed before that lock is released, so a concurrent writer
+        cannot recreate the sidecar and believe it still excludes this
+        process. A missing document is not an error: the sidecar is still
+        removed. A directory at this path raises ``IsADirectoryError``.
+        """
+        if is_directory(self._path):
+            raise IsADirectoryError(self._path)
+        if self._external_batch:
+            self.rollback_deferred()
+        file_lock = self._lock
+        if isinstance(file_lock, FcntlLock) and file_lock.is_sidecar_for(self._path):
+            delete_document(self._path, lock=file_lock)
+        else:
+            with file_lock:
+                delete_document(self._path)
+        self._overlay.clear()
+        self._overwrite = False
+        self._mark_absent()
 
     def begin_deferred(self) -> None:
         """Start deferring writes without taking this file's lock.

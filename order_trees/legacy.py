@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import uuid
 from collections.abc import MutableMapping
 from typing import Any, Optional
@@ -44,6 +43,7 @@ from order_trees.constants import (
     TARGET_PRICE,
 )
 from order_trees.filemap import FileMap
+from order_trees.locking import FcntlLock, transfer_document
 from order_trees.orders import new_order_record
 
 log = logging.getLogger(__name__)
@@ -312,15 +312,11 @@ class OrderTree(JsonCache):
             order = cls.from_order_id(order_id)
         except FileNotFoundError:
             return
-        # Read identifiers before unlinking. A missing file reloads as an
-        # empty document, and the id would be gone.
+        # Read identifiers before remove(). Lookup on a missing file raises
+        # Gone, and the id would be gone with it.
         id_ = order.get(ID, order._id)
         secondary_id = order.get(ORDER_ID_FIELD)
-        path = order.filename
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
+        order._map.remove()
         cls._CACHE.pop(id_, None)
         cls._ORDER_MAP.pop(secondary_id, None)
         cls._ORDER_MAP.pop(id_, None)
@@ -429,10 +425,9 @@ class OrderTree(JsonCache):
         dest_dir = os.path.join(self.DIRECTORY, "completed")
         os.makedirs(dest_dir, exist_ok=True)
         dest = os.path.join(dest_dir, str(id_) + FILE_EXT)
-        try:
-            shutil.move(src, dest)
-        except FileNotFoundError:
-            pass
+        file_lock = self._map._lock
+        sidecar_lock = file_lock if isinstance(file_lock, FcntlLock) else None
+        transfer_document(src, dest, lock=sidecar_lock)
         # filename stays in the active directory. dump() does not recreate it.
         self._map.seed(kept, write=False)
         self._ORDER_MAP.pop(oid, None)
