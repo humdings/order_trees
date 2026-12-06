@@ -16,7 +16,7 @@ A `batch` that loaded a file an outsider then changed or removed raises `Conflic
 
 `DirMap.pop` deletes the file and returns a plain dict. `FileMap.pop` removes one field and writes the document. Legacy cache objects follow the gone rule. Advisory locks coordinate library users only. Outside edits are detected, not blocked. An optional `on_remove(key, last_document_or_None)` runs once when a directory map notices a key is gone. The default is no callback.
 
-A library delete (`del records[key]`, `DirMap.pop`, a batch commit that deletes a key, or `FileMap.remove`) also removes the lock sidecar. The sidecar stays locked until the document is unlinked, and the sidecar itself is unlinked before that lock is released. An outside `rm` does not remove the sidecar. `prune_orphan_locks` deletes sidecars whose document is gone and skips any sidecar that is currently held.
+A library delete (`del records[key]`, `DirMap.pop`, a batch commit that deletes a key, or `FileMap.remove`) also removes the lock sidecar. The sidecar stays locked until the document is unlinked, and the sidecar itself is unlinked before that lock is released. An outside `rm` does not remove the sidecar. `prune_orphan_locks` deletes sidecars whose document is gone and skips any sidecar that is currently held. A directory index, when one exists, is updated in that same hold (rule 16).
 
 ## Agreed
 
@@ -257,6 +257,8 @@ The protocol, for cooperating processes:
 4. Unlink the sidecar while the lock is still held, and only if the path still names the inode we hold. Then fsync the directory. Releasing the lock closes the descriptor. The lock was on an inode that no longer has a name.
 5. Do not unlink the sidecar a second time. A writer that arrives after step 4 creates a new sidecar (a new inode) and may create the document. This delete does not remove that new pair.
 
+When a directory index exists, it is updated in this hold before step 4. The stamp is cleared first, the document is unlinked, the index is published without that key, and only then is the sidecar unlinked. Rule 16.
+
 Unlinking the sidecar after the lock was released would let a writer lock the old sidecar and recreate the document, and the following unlink would remove the sidecar from under them. A third process could then create another sidecar and also acquire it. Both would write. Step 4 closes that race.
 
 An outside `rm` of the document does not take the lock and does not remove the sidecar. The key is still an implicit delete (rule 1). The sidecar stays until `prune_orphan_locks` or a later library delete of that path.
@@ -284,10 +286,45 @@ For each candidate, if the document is a regular file, the sidecar stays. Otherw
 - If the lock is acquired, the document is checked again. When it is still absent and the descriptor still names the directory entry, the sidecar is unlinked while the lock is held, then the lock is released.
 - If the document is a regular file once the lock is held, the sidecar stays.
 
-Pruning does not delete documents. It does not wait on a lock another process holds.
+Pruning does not delete documents. It does not wait on a lock another process holds. It does not delete a directory index, the index stamp, or the index lock. Those names are not document sidecars. Rule 16.
 
 Tests:
 
 - `tests/test_lock_lifecycle.py::test_prune_removes_free_orphans_and_skips_held_locks`
 - `tests/test_lock_lifecycle.py::test_prune_respects_a_custom_suffix`
 - `tests/test_lock_lifecycle.py::test_prune_missing_directory_and_rejects_a_file`
+
+### 16. An optional directory index is derived data
+
+The documents are the source of truth. An index beside them stores each document's parsed object and its file signature so a full load can skip opening every file. The index is optional. Nothing creates one until `rebuild_index` (or `DirMap.rebuild_index`). Deleting the index file turns maintenance off. The next rebuild of the same files writes the same bytes.
+
+The index file is `.order_trees.index`. The stamp is `.order_trees.index.gen`. The index lock is `.order_trees.index.lock`. All three are dotfiles, so a directory scan does not treat them as documents. The stamp is a generation. The generation is the SHA-256 of the canonical index entries. Readers trust the index only when all of these hold:
+
+- the index parses, its version is 1, and its suffix is the suffix being read
+- the generation stored in the index is the hash of its entries
+- the stamp text equals that generation
+- the set of document names in the directory equals the indexed names
+- each document's `(mtime_ns, ctime_ns, size, inode)` equals the indexed signature
+
+Any miss is stale. `read_documents` and `DirMap.documents` then read every document and return those objects. They do not create files, do not take the index lock, and do not rewrite a stale index. A read-only directory can still be read. `verify_index` does the same checks and then parses every document and compares the objects. It does not write. `content` means the signatures agreed and the objects did not.
+
+Writers that change a document keep a live index in step with that change. The document sidecar is acquired first (rules 14 and 15, and the same order `DirMap.batch` already uses for the directory lock). The index lock is next, and only when an index, a stamp, or an index lock is already present. The stamp is cleared before the document is mutated and written again only after the new index bytes are durable. Clearing the stamp covers a signature that does not move. Publishing the index after the document covers a crash in between: the stamp does not match, so a reader scans. The published entries for the other keys are the ones already in the index; the changed key is the document just written, or is removed when the file is gone.
+
+That hold covers `FileMap` item writes, `update`, `pop` of a field, `replace`, `create`, nested writes, `DirMap` assignment, `del`, `DirMap.pop`, a batch commit's writes and deletes, `FileMap.remove`, `delete_document`, and `transfer_document`. A batch that rolls back does not touch the index. A failed document write restores the stamp it cleared. A failure to publish after the document is durable leaves the stamp cleared and the document write stands. Two writers serialize on the index lock, so one publish cannot drop the other's key. The index lock is not the directory lock and it is not a document sidecar. `prune_orphan_locks` leaves the index, the stamp, and the index lock in place.
+
+`transfer_document` clears the stamps, moves the file, then removes the source key and adds the destination key while the source sidecar is still held. A destination whose bytes are not a document is left stale rather than indexed as something else. A directory with no index does not gain one from the move.
+
+`python -m order_trees.index rebuild DIRECTORY` rebuilds. `python -m order_trees.index verify DIRECTORY` checks and does not write. Verify exits 0 when the index is fresh and 1 when it is not.
+
+Tests:
+
+- `tests/test_index.py::test_rebuild_is_deterministic_and_round_trips`
+- `tests/test_index.py::test_documents_use_the_index_and_fall_back_when_it_is_gone`
+- `tests/test_index.py::test_writers_keep_the_index_fresh`
+- `tests/test_index.py::test_crash_before_publish_is_stale_and_not_wrong`
+- `tests/test_index.py::test_failed_write_restores_a_fresh_index`
+- `tests/test_index.py::test_reads_do_not_write`
+- `tests/test_index.py::test_transfer_updates_both_directories`
+- `tests/test_index.py::test_prune_leaves_the_index_and_a_stale_index_is_not_trusted`
+- `tests/test_index.py::test_concurrent_writers_leave_a_fresh_index`
+- `tests/test_index.py::test_cli_rebuild_and_verify`

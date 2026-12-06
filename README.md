@@ -38,6 +38,15 @@ Conflict policy is overlay. On a partial write, if the file changed since the la
 
 `modify(key, fn)` and `with m.batch():` hold the lock across the read and the write, and a batch writes once. An exception inside `batch()` does not write. `m[k] = m[k] + 1` is not atomic; the read happens before the lock.
 
+## Directory index
+
+A directory can carry an optional index of its documents. The JSON files stay the source of truth. `rebuild_index(directory)` writes the index. The same files rebuild to the same bytes. `records.documents()` returns every document from the index when the stamp, generation, names, and file signatures still match, and reads each file when the index is missing or stale. A read does not create or repair the index, so a read-only open still works. Writers update the index when it is present. A crash leaves it matching or detectably stale.
+
+```
+python -m order_trees.index rebuild records
+python -m order_trees.index verify records
+```
+
 Nested dicts and lists are proxies. `m["child"]["k"] = 1` writes the file. `write_through=False` returns a copy instead, and that copy is stored only if you assign it back.
 
 ## When a file disappears
@@ -58,3 +67,5 @@ nix develop --command python -m order_trees.benchmark
 ```
 
 The benchmark prints lookup time for an unchanged file and for a file that was just replaced. One run: stat 1.3 µs unchanged and 11 µs changed; inotify 0.9 µs unchanged and 18 µs changed.
+
+It also prints a full load of 800 and 5,000 small documents, scanning each file and then using a directory index. One run, median of three rounds, after a best-effort `posix_fadvise` drop: 800 documents, scan 39.0 ms cold and 3.9 ms warm, index 15.0 ms cold and 3.6 ms warm; 5,000 documents, scan 226 ms cold and 24.3 ms warm, index 88.5 ms cold and 23.6 ms warm. Cold is the first load in a new process. Warm is the next load on the same mapping.
