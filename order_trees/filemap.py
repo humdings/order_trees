@@ -20,6 +20,10 @@ lock across the read and the write, so a read-modify-write inside them is
 atomic against other cooperating writers. ``m[k] = m[k] + 1`` is not: the
 read happens before the lock.
 
+When the parent directory has a document index, the write updates that
+index before the file lock is released. The index is derived. A failure
+to publish it leaves the index stale and the document write stands.
+
 ``batch`` holds the lock and writes once, when the block exits cleanly.
 An exception rolls the memory image back and does not write.
 
@@ -43,6 +47,7 @@ from typing import Any, Callable, Optional, Union
 from order_trees.atomic import atomic_write
 from order_trees.codec import Codec, JsonCodec
 from order_trees.errors import Conflict, DocumentError, EmptyFileError, Gone
+from order_trees.index import IndexTransaction
 from order_trees.locking import FcntlLock, delete_document, lock_path_for
 from order_trees.proxy import wrap
 from order_trees.reload import file_signature, is_directory, is_regular_file, make_reload
@@ -687,6 +692,10 @@ class FileMap(MutableMapping[str, Any]):
         saved = dict(self._data)
         saved_overlay = dict(self._overlay)
         saved_overwrite = self._overwrite
+        txn = IndexTransaction([self._path])
+        previous: dict[Any, Any] = {}
+        activated = False
+        durable = False
         try:
             for _ in range(8):
                 signature = file_signature(self._path)
@@ -710,7 +719,11 @@ class FileMap(MutableMapping[str, Any]):
                         else:
                             document.pop(key, None)
                 payload = self._codec.dump(document)
+                if not activated:
+                    previous = txn.activate()
+                    activated = True
                 atomic_write(self._path, payload)
+                durable = True
                 new_sig = file_signature(self._path)
                 self._data = document
                 self._base_sig = new_sig
@@ -718,8 +731,12 @@ class FileMap(MutableMapping[str, Any]):
                 self._overwrite = False
                 self._loaded = True
                 self._reload.observe(new_sig)
+                if new_sig is not None:
+                    txn.finish(upserts=[(self._path, document, new_sig)])
                 return
         except Exception:
+            if activated and not durable:
+                txn.abort(previous)
             # The target was not replaced (or a later step failed). Match
             # memory to whatever is on disk now so a failed set does not
             # linger as a phantom value.
@@ -730,4 +747,6 @@ class FileMap(MutableMapping[str, Any]):
                 self._overlay = saved_overlay
                 self._overwrite = saved_overwrite
             raise
+        finally:
+            txn.close()
         raise OSError(f"could not commit a stable write to {self._path}")

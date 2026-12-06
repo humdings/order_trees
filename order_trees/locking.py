@@ -48,6 +48,11 @@ not a document sidecar and is left in place.
 ``transfer_document`` is the same critical section for a library move:
 the source sidecar is held across the move, then dropped once the source
 path is no longer a regular file.
+
+A directory index, when one is present, is updated inside that same hold.
+The stamp is cleared before the document changes and published after. See
+``order_trees.index``. Pruning does not remove the index, its stamp, or
+its lock: those names are not document sidecars.
 """
 
 from __future__ import annotations
@@ -60,7 +65,7 @@ import stat
 import threading
 from pathlib import Path
 from types import TracebackType
-from typing import Optional
+from typing import Any, Optional
 
 from order_trees.atomic import durable_unlink, fsync_directory
 
@@ -270,15 +275,30 @@ def delete_document(path: Path | str, *, lock: Optional[FcntlLock] = None) -> No
         lock = FcntlLock(sidecar)
     elif not isinstance(lock, FcntlLock) or not _paths_match(Path(lock.path), sidecar):
         raise ValueError(f"lock is not the sidecar for {path}")
+    from order_trees.index import IndexTransaction
+
     for _ in range(64):
         lock.acquire()
+        txn = IndexTransaction([path])
+        previous: dict[Path, bytes | None] = {}
+        activated = False
+        removed = False
         try:
             if not lock.holds_entry():
                 continue
+            previous = txn.activate()
+            activated = True
             durable_unlink(path)
+            removed = True
+            txn.finish(removals=[path])
             lock.unlink_while_held()
             return
+        except Exception:
+            if activated and not removed:
+                txn.abort(previous)
+            raise
         finally:
+            txn.close()
             lock.release()
     raise OSError(f"could not delete {path}: the lock sidecar kept changing")
 
@@ -380,10 +400,53 @@ def transfer_document(
 
 
 def _move_and_drop(src: Path, dest: Path, lock: FcntlLock) -> None:
+    from order_trees.codec import JsonCodec
+    from order_trees.errors import DocumentError
+    from order_trees.index import IndexTransaction, _load_object
+    from order_trees.reload import file_signature
+
     with lock:
+        txn = IndexTransaction([src, dest])
+        previous: dict[Path, bytes | None] = {}
+        activated = False
         try:
-            shutil.move(os.fspath(src), os.fspath(dest))
-        except FileNotFoundError:
-            pass
-        if not _is_regular_file(src):
+            previous = txn.activate()
+            activated = True
+            try:
+                shutil.move(os.fspath(src), os.fspath(dest))
+            except FileNotFoundError:
+                pass
+            if _is_regular_file(src):
+                txn.abort(previous)
+                return
+            upserts: list[tuple[Path, dict[str, Any], tuple[int, int, int, int]]] = []
+            abandon: list[Path] = []
+            if txn.is_live(dest.parent):
+                signature = file_signature(dest) if _is_regular_file(dest) else None
+                document: dict[str, Any] | None
+                try:
+                    document = (
+                        _load_object(dest, JsonCodec(impl="stdlib"))
+                        if signature is not None
+                        else None
+                    )
+                except (OSError, DocumentError):
+                    document = None
+                    signature = None
+                if document is None or signature is None:
+                    abandon.append(dest.parent)
+                else:
+                    upserts.append((dest, document, signature))
+            txn.finish(upserts=upserts, removals=[src], abandon=abandon)
             lock.unlink_while_held()
+        except Exception:
+            if activated and _is_regular_file(src):
+                txn.abort(previous)
+            elif activated and not _is_regular_file(src):
+                try:
+                    lock.unlink_while_held()
+                except Exception:
+                    pass
+            raise
+        finally:
+            txn.close()

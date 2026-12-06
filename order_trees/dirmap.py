@@ -24,6 +24,13 @@ from typing import Any, Optional, Union
 from order_trees.codec import Codec, JsonCodec
 from order_trees.errors import Conflict
 from order_trees.filemap import FileMap
+from order_trees.index import (
+    DocumentCache,
+    IndexStatus,
+    read_documents,
+    rebuild_index,
+    verify_index,
+)
 from order_trees.locking import FcntlLock, delete_document, prune_orphan_locks
 from order_trees.reload import (
     entry_is_regular_file,
@@ -90,6 +97,7 @@ class DirMap(MutableMapping[str, FileMap]):
         self._deferred: dict[str, FileMap] = {}
         self._pending_deletes: set[str] = set()
         self._dir_lock = FcntlLock(self.path / ".order_trees.lock")
+        self._document_cache = DocumentCache()
 
     def close(self) -> None:
         for fm in self._maps.values():
@@ -376,6 +384,38 @@ class DirMap(MutableMapping[str, FileMap]):
         if self._on_remove is not None:
             payload = copy.deepcopy(last) if isinstance(last, dict) else None
             self._on_remove(key, payload)
+
+    def documents(self) -> dict[str, dict[str, Any]]:
+        """Plain copy of every document in this directory.
+
+        Uses the directory index when it is fresh and reads each file when
+        the index is missing or stale. Does not create or repair an index.
+        Inside ``batch``, uncommitted edits are included and pending deletes
+        are omitted. The result is not a ``FileMap``.
+        """
+        docs = read_documents(
+            self.path,
+            suffix=self._suffix,
+            codec=self._codec,
+            cache=self._document_cache,
+        )
+        if not self._batch_depth:
+            return docs
+        for key in self._pending_deletes:
+            docs.pop(key, None)
+        for key, fm in self._deferred.items():
+            if key not in self._pending_deletes:
+                docs[key] = fm.to_dict()
+        return docs
+
+    def rebuild_index(self) -> IndexStatus:
+        """Write a fresh index for this directory. See ``rebuild_index``."""
+        self._document_cache = DocumentCache()
+        return rebuild_index(self.path, suffix=self._suffix, codec=self._codec)
+
+    def verify_index(self) -> IndexStatus:
+        """Compare the index to the files. Does not write."""
+        return verify_index(self.path, suffix=self._suffix, codec=self._codec)
 
     def prune_orphan_locks(self) -> list[Path]:
         """Remove lock sidecars here whose document file is gone.

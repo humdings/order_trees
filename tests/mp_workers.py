@@ -101,6 +101,48 @@ def stress_writer(directory: str, key: str, cycles: int) -> None:
     book.close()
 
 
+def index_mutator(directory: str, keys: list[str], cycles: int, seed: int) -> None:
+    from order_trees import DirMap
+    from order_trees.errors import Conflict, Gone
+
+    book = DirMap(directory)
+    for i in range(cycles):
+        key = keys[(i + seed) % len(keys)]
+        op = (i + seed) % 6
+        try:
+            if op == 0:
+                book[key] = {"n": i, "seed": seed, "pad": "p" * (4 + (i % 7))}
+            elif op == 1:
+                if key in book:
+                    book[key]["n"] = i
+            elif op == 2:
+                if key in book:
+                    book[key].update({"n": i, "flag": True})
+            elif op == 3:
+                book.pop(key)
+            elif op == 4:
+                with book.batch():
+                    if key in book:
+                        del book[key]
+                    other = keys[(i + 1) % len(keys)]
+                    book[other] = {"n": i, "batch": seed}
+            elif key in book:
+                book[key].pop("pad", None)
+        except (KeyError, Gone, Conflict, FileNotFoundError, OSError):
+            continue
+    book.close()
+
+
+def index_pruner(directory: str, cycles: int) -> None:
+    import time
+
+    from order_trees import prune_orphan_locks
+
+    for _ in range(cycles):
+        prune_orphan_locks(directory)
+        time.sleep(0.001)
+
+
 def stress_deleter(directory: str, key: str, cycles: int) -> None:
     from order_trees import DirMap
 

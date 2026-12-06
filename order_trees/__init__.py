@@ -42,6 +42,7 @@ from order_trees.factory import (
     symbol_order_dir,
 )
 from order_trees.filemap import OVERLAY_POLICY, FileMap
+from order_trees.index import IndexStatus, read_documents, rebuild_index, verify_index
 from order_trees.legacy import JsonCache, OrderTree
 from order_trees.locking import FcntlLock, NullLock, delete_document, prune_orphan_locks
 from order_trees.orders import new_order_record, stage_order
@@ -56,6 +57,10 @@ from order_trees.reload import (
 __all__ = [
     "FileMap",
     "DirMap",
+    "IndexStatus",
+    "read_documents",
+    "rebuild_index",
+    "verify_index",
     "OVERLAY_POLICY",
     "Codec",
     "JsonCodec",
